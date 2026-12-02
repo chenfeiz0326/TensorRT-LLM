@@ -103,6 +103,94 @@ def test_no_deferral_where_a_module_cannot_reload_its_weights(checkpoint, monkey
     assert not loader.has_deferred_checkpoint
 
 
+def _record_load_builds(monkeypatch, modules):
+    """List what a load queues beside its checkpoint read (``_start_load_builds``)
+    and whether the builds are held open when the checkpoint is read."""
+    from tensorrt_llm._torch import flashinfer_utils
+
+    monkeypatch.setattr(LlamaForCausalLM, "flashinfer_modules_to_prebuild", modules)
+    events = []
+    monkeypatch.setattr(
+        flashinfer_utils,
+        "queue_flashinfer_module_builds",
+        lambda names: events.append(("queued", tuple(names), KernelBuilder.get().rehearsing())),
+    )
+    read = ModelLoader._load_checkpoint_weights
+
+    def checkpoint_read(self, *args, **kwargs):
+        events.append(("checkpoint", self.has_load_builds))
+        return read(self, *args, **kwargs)
+
+    monkeypatch.setattr(ModelLoader, "_load_checkpoint_weights", checkpoint_read)
+    return events
+
+
+@cuda
+def test_a_model_that_does_not_rehearse_builds_its_flashinfer_modules_while_it_loads(
+    checkpoint, monkeypatch
+):
+    _kernel_builder(monkeypatch, rehearse=True, declared=False)
+    events = _record_load_builds(monkeypatch, ("sampling", "rope"))
+    loader, _ = _load(checkpoint, defer_checkpoint=True)
+    assert not loader.has_deferred_checkpoint
+    # Queued in a rehearsal before the checkpoint is read, and held open beside the read.
+    assert events == [("queued", ("sampling", "rope"), True), ("checkpoint", True)]
+    assert loader.has_load_builds
+    loader.join_load_builds()
+    assert not loader.has_load_builds
+
+
+@cuda
+@pytest.mark.parametrize(
+    "defer, rehearse, declared, modules",
+    [
+        (False, True, False, ("sampling",)),
+        (True, False, False, ("sampling",)),
+        (True, True, False, ()),
+        (True, True, True, ("sampling",)),
+    ],
+    ids=["not_deferring", "rehearsal_off", "no_modules", "rehearses_on_dummy_weights"],
+)
+def test_no_builds_beside_the_checkpoint_load(
+    checkpoint, monkeypatch, defer, rehearse, declared, modules
+):
+    _kernel_builder(monkeypatch, rehearse=rehearse, declared=declared)
+    events = _record_load_builds(monkeypatch, modules)
+    loader, _ = _load(checkpoint, defer_checkpoint=defer)
+    assert not loader.has_load_builds
+    # A model that rehearses on dummy weights defers its checkpoint instead.
+    assert loader.has_deferred_checkpoint == declared
+    assert ("queued", modules, True) not in events
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_describes_every_module_a_model_can_prebuild(monkeypatch):
+    from tensorrt_llm._torch import flashinfer_utils
+
+    if not flashinfer_utils.IS_FLASHINFER_AVAILABLE:
+        pytest.skip("flashinfer is not installed")
+    queued = []
+    monkeypatch.setattr(
+        flashinfer_utils,
+        "queue_flashinfer_module_build",
+        lambda name, gen_spec: queued.append((name, gen_spec)),
+    )
+    names = list(flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES)
+    flashinfer_utils.queue_flashinfer_module_builds(names)
+    assert [name for name, _ in queued] == names
+    for name, gen_spec in queued:
+        module, function = flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES[name]
+        # A function the worker process imports by name.
+        assert callable(gen_spec) and gen_spec.__name__ == function, name
+    # A module this FlashInfer does not describe is left to its first use.
+    monkeypatch.setitem(
+        flashinfer_utils.PREBUILDABLE_FLASHINFER_MODULES, "missing", ("flashinfer.jit", "gen_none")
+    )
+    queued.clear()
+    flashinfer_utils.queue_flashinfer_module_builds(["missing", "sampling"])
+    assert [name for name, _ in queued] == ["sampling"]
+
+
 @pytest.mark.cpu_only
 def test_only_a_decoder_runner_with_context_warmups_rehearses():
     from types import SimpleNamespace
